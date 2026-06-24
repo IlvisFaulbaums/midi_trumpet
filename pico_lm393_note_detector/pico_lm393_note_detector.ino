@@ -1,21 +1,26 @@
 /*
   Raspberry Pi Pico + KY-037/KY-038/LM393 microphone module
-  Trompetes munstuka skanosas frekvences/nots noteiksana
+  Casio Casiotone CT-S300 mono FFT note/frequency detector
 
   Arduino IDE:
     - Board: Raspberry Pi Pico / RP2040
     - Serial Monitor: 115200 baud
 
-  Pieslegums:
-    - Sensora AO -> Pico GP26 / ADC0
-    - Sensora GND -> Pico GND
-    - Sensora VCC -> Pico 3V3
+  Test setup:
+    - Play ONE key at a time on the CT-S300.
+    - Turn accompaniment/chords off.
+    - For easiest testing use a simple tone: organ, flute, sine-like pad, etc.
+    - Put the microphone near the speaker and use medium/high keyboard volume.
 
-  Svarigi:
-    - Pico ADC ieeja nav 5 V toleranta. Nebaro moduli no 5 V, ja AO iet uz Pico.
-    - Izmanto AO analogo izeju. DO/LM393 digitala izeja neder frekvences noteiksanai.
-    - Ja klusuma laika joprojam drukajas notis, palielini MIN_RMS_GATE vai pagriez
-      modula potenciometru mazak jutigu.
+  Wiring:
+    - Sensor AO  -> Pico GP26 / ADC0
+    - Sensor GND -> Pico GND
+    - Sensor VCC -> Pico 3V3
+
+  Important:
+    - Pico ADC is not 5 V tolerant. Do not power the module from 5 V if AO
+      goes to Pico ADC.
+    - Use AO analog output. DO/LM393 digital output is not suitable for FFT.
 */
 
 #include <Arduino.h>
@@ -23,50 +28,51 @@
 
 const int MIC_PIN = 26;  // GP26 = ADC0
 
-const uint16_t SAMPLE_RATE = 8000;  // Hz
-const uint16_t FFT_SIZE = 512;      // jabut 2 pakapei
-const uint16_t PRINT_PERIOD_MS = 80;
+// 1024 samples at 8 kHz gives 7.8125 Hz bins and about 128 ms latency.
+// That is a good compromise for CT-S300 mono note tests.
+const uint16_t SAMPLE_RATE = 8000;
+const uint16_t FFT_SIZE = 1024;  // must be power of two
+const uint16_t PRINT_PERIOD_MS = 60;
 
-const float MIN_NOTE_FREQ = 80.0f;
-const float MAX_NOTE_FREQ = 1000.0f;
+// CT-S300 has a 61-key range around C2..C7. Keep a little margin.
+const float MIN_NOTE_FREQ = 60.0f;
+const float MAX_NOTE_FREQ = 2200.0f;
 
-// Slegt "noti" tikai tad, ja signals ir skaidri virs klusuma.
-// Vertiba ir ADC skaitu RMS pec DC nobides nonemsanas.
-const float MIN_RMS_GATE = 28.0f;
-const float NOISE_GATE_MULTIPLIER = 3.2f;
+// Gate output only when the signal is clearly above room noise.
+// Value is ADC-count RMS after removing DC offset.
+const float MIN_RMS_GATE = 22.0f;
+const float NOISE_GATE_MULTIPLIER = 3.0f;
 
-// Spektra un autokorelacijas kvalitates slieksni.
+// FFT quality thresholds. Increase these if silence/noise still prints notes.
+const float SCORE_TO_NOISE_MIN = 6.0f;
 const float PEAK_TO_NOISE_MIN = 5.0f;
-const float AUTOCORR_MIN = 0.55f;
+const float NON_HARMONIC_RATIO_MAX = 0.58f;
 
+const uint8_t HARMONIC_COUNT = 4;
+const float HARMONIC_WEIGHTS[HARMONIC_COUNT] = {1.0f, 0.62f, 0.38f, 0.24f};
 const float PI_F = 3.14159265358979323846f;
 
-int16_t centeredSamples[FFT_SIZE];
 float windowTable[FFT_SIZE];
 float realPart[FFT_SIZE];
 float imagPart[FFT_SIZE];
 float magnitude[FFT_SIZE / 2];
-float corrTable[(SAMPLE_RATE / 80) + 2];  // lags 0..101 pie 8 kHz
 
 float noiseRms = MIN_RMS_GATE / NOISE_GATE_MULTIPLIER;
 float smoothedFreq = 0.0f;
 bool haveSmoothedFreq = false;
 uint32_t lastPrintMs = 0;
 
-struct FftPeak {
+struct MonoFftResult {
   bool valid;
   float freq;
+  float scoreToNoise;
   float peakToNoise;
-};
-
-struct AutoPeak {
-  bool valid;
-  float freq;
-  float confidence;
+  float nonHarmonicRatio;
 };
 
 void buildWindowTable() {
   for (uint16_t i = 0; i < FFT_SIZE; i++) {
+    // Hamming window: stable spectrum for note detection.
     windowTable[i] = 0.54f - 0.46f * cosf((2.0f * PI_F * i) / (FFT_SIZE - 1));
   }
 }
@@ -79,15 +85,15 @@ float currentRmsGate() {
 float captureAudioFrame() {
   const uint32_t periodUs = 1000000UL / SAMPLE_RATE;
   uint32_t nextSampleAt = micros();
-  int32_t rawSamples[FFT_SIZE];
-  int64_t sum = 0;
+  uint16_t rawSamples[FFT_SIZE];
+  uint32_t sum = 0;
 
   for (uint16_t i = 0; i < FFT_SIZE; i++) {
     while ((int32_t)(micros() - nextSampleAt) < 0) {
-      // Precizai paraugosanai gaidam nakamo 125 us soli.
+      // Wait for the next exact sampling slot.
     }
 
-    int32_t raw = analogRead(MIC_PIN);
+    uint16_t raw = analogRead(MIC_PIN);
     rawSamples[i] = raw;
     sum += raw;
     nextSampleAt += periodUs;
@@ -98,7 +104,6 @@ float captureAudioFrame() {
 
   for (uint16_t i = 0; i < FFT_SIZE; i++) {
     float centered = (float)rawSamples[i] - avg;
-    centeredSamples[i] = (int16_t)centered;
     sumSquares += centered * centered;
 
     realPart[i] = centered * windowTable[i];
@@ -109,15 +114,15 @@ float captureAudioFrame() {
 }
 
 void updateNoiseFloor(float rms) {
-  // Lenam pielagojamies tikai klusiem kadriem, lai skanosa nots nepacel slieksni.
+  // Learn the room/sensor noise only from quiet frames.
   noiseRms = (noiseRms * 0.98f) + (rms * 0.02f);
 }
 
 void calibrateNoiseFloor() {
-  Serial.println("Kalibre klusumu... 1 sekundi neklausies/skani pec iespejas klusu.");
+  Serial.println("Calibrating silence... keep the keyboard quiet for about 1 s.");
 
   float total = 0.0f;
-  const uint8_t frames = 14;
+  const uint8_t frames = 8;
 
   for (uint8_t i = 0; i < frames; i++) {
     total += captureAudioFrame();
@@ -129,9 +134,9 @@ void calibrateNoiseFloor() {
     noiseRms = 1.0f;
   }
 
-  Serial.print("Klusuma RMS: ");
+  Serial.print("Noise RMS: ");
   Serial.print(noiseRms, 1);
-  Serial.print("  Nots slieksnis RMS: ");
+  Serial.print("  Note gate RMS: ");
   Serial.println(currentRmsGate(), 1);
 }
 
@@ -186,163 +191,179 @@ void computeFft(float* real, float* imag, uint16_t n) {
   }
 }
 
-FftPeak findFftPeak() {
+uint16_t minNoteBin() {
+  uint16_t bin = (uint16_t)ceilf((MIN_NOTE_FREQ * FFT_SIZE) / SAMPLE_RATE);
+  return bin < 1 ? 1 : bin;
+}
+
+uint16_t maxNoteBin() {
+  uint16_t bin = (uint16_t)floorf((MAX_NOTE_FREQ * FFT_SIZE) / SAMPLE_RATE);
+  uint16_t limit = (FFT_SIZE / 2) - 3;
+  return bin > limit ? limit : bin;
+}
+
+float localMagnitudeMax(uint16_t bin) {
+  float best = magnitude[bin];
+
+  if (bin > 0 && magnitude[bin - 1] > best) {
+    best = magnitude[bin - 1];
+  }
+  if (bin + 1 < FFT_SIZE / 2 && magnitude[bin + 1] > best) {
+    best = magnitude[bin + 1];
+  }
+
+  return best;
+}
+
+float harmonicScore(uint16_t fundamentalBin) {
+  float score = 0.0f;
+  float weightSum = 0.0f;
+
+  for (uint8_t h = 1; h <= HARMONIC_COUNT; h++) {
+    uint16_t harmonicBin = fundamentalBin * h;
+    if (harmonicBin >= FFT_SIZE / 2) {
+      break;
+    }
+
+    float weight = HARMONIC_WEIGHTS[h - 1];
+    score += weight * localMagnitudeMax(harmonicBin);
+    weightSum += weight;
+  }
+
+  if (weightSum <= 0.0f) {
+    return 0.0f;
+  }
+
+  return score / weightSum;
+}
+
+bool binIsHarmonicOf(uint16_t bin, uint16_t fundamentalBin) {
+  for (uint8_t h = 1; h <= HARMONIC_COUNT + 1; h++) {
+    uint16_t harmonicBin = fundamentalBin * h;
+    if (harmonicBin >= FFT_SIZE / 2) {
+      break;
+    }
+
+    uint16_t distance = bin > harmonicBin ? bin - harmonicBin : harmonicBin - bin;
+    if (distance <= 2) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+float refinedFrequencyFromBin(uint16_t bin) {
+  uint16_t bestBin = bin;
+  float bestMag = magnitude[bin];
+
+  for (int8_t offset = -2; offset <= 2; offset++) {
+    int16_t candidate = (int16_t)bin + offset;
+    if (candidate < 1 || candidate >= (FFT_SIZE / 2) - 1) {
+      continue;
+    }
+
+    if (magnitude[candidate] > bestMag) {
+      bestMag = magnitude[candidate];
+      bestBin = candidate;
+    }
+  }
+
+  float interpolatedBin = bestBin;
+  if (bestBin > 0 && bestBin < (FFT_SIZE / 2) - 1) {
+    float left = magnitude[bestBin - 1];
+    float center = magnitude[bestBin];
+    float right = magnitude[bestBin + 1];
+    float denom = left - (2.0f * center) + right;
+
+    if (fabsf(denom) > 0.0001f) {
+      float correction = 0.5f * (left - right) / denom;
+      if (correction > -1.0f && correction < 1.0f) {
+        interpolatedBin += correction;
+      }
+    }
+  }
+
+  return (interpolatedBin * SAMPLE_RATE) / FFT_SIZE;
+}
+
+MonoFftResult findMonoFftNote() {
   computeFft(realPart, imagPart, FFT_SIZE);
-
-  uint16_t minBin = (uint16_t)ceilf((MIN_NOTE_FREQ * FFT_SIZE) / SAMPLE_RATE);
-  uint16_t maxBin = (uint16_t)floorf((MAX_NOTE_FREQ * FFT_SIZE) / SAMPLE_RATE);
-
-  if (minBin < 1) {
-    minBin = 1;
-  }
-  if (maxBin > (FFT_SIZE / 2) - 2) {
-    maxBin = (FFT_SIZE / 2) - 2;
-  }
-
-  uint16_t peakBin = minBin;
-  float peakMag = 0.0f;
 
   for (uint16_t bin = 0; bin < FFT_SIZE / 2; bin++) {
     magnitude[bin] = sqrtf(realPart[bin] * realPart[bin] + imagPart[bin] * imagPart[bin]);
   }
 
-  for (uint16_t bin = minBin; bin <= maxBin; bin++) {
-    if (magnitude[bin] > peakMag) {
-      peakMag = magnitude[bin];
-      peakBin = bin;
-    }
-  }
+  uint16_t minBin = minNoteBin();
+  uint16_t maxBin = maxNoteBin();
 
   float noiseTotal = 0.0f;
-  uint16_t noiseBins = 0;
+  float rawPeak = 0.0f;
+  uint16_t rawPeakBin = minBin;
+  uint16_t bandBins = 0;
 
   for (uint16_t bin = minBin; bin <= maxBin; bin++) {
-    int16_t distance = (int16_t)bin - (int16_t)peakBin;
-    if (abs(distance) <= 2) {
-      continue;
+    float mag = magnitude[bin];
+    noiseTotal += mag;
+    bandBins++;
+
+    if (mag > rawPeak) {
+      rawPeak = mag;
+      rawPeakBin = bin;
     }
-    noiseTotal += magnitude[bin];
-    noiseBins++;
   }
 
-  float noiseAverage = noiseBins > 0 ? noiseTotal / noiseBins : 1.0f;
+  float noiseAverage = bandBins > 0 ? noiseTotal / bandBins : 1.0f;
   if (noiseAverage < 1.0f) {
     noiseAverage = 1.0f;
   }
 
-  float peakToNoise = peakMag / noiseAverage;
-  if (peakToNoise < PEAK_TO_NOISE_MIN) {
-    return {false, 0.0f, peakToNoise};
-  }
+  float bestScore = 0.0f;
+  uint16_t bestBin = minBin;
 
-  float interpolatedBin = peakBin;
-  if (peakBin > 0 && peakBin < (FFT_SIZE / 2) - 1) {
-    float left = magnitude[peakBin - 1];
-    float center = magnitude[peakBin];
-    float right = magnitude[peakBin + 1];
-    float denom = left - (2.0f * center) + right;
-
-    if (fabsf(denom) > 0.0001f) {
-      float offset = 0.5f * (left - right) / denom;
-      if (offset > -1.0f && offset < 1.0f) {
-        interpolatedBin += offset;
-      }
+  for (uint16_t bin = minBin; bin <= maxBin; bin++) {
+    float score = harmonicScore(bin);
+    if (score > bestScore) {
+      bestScore = score;
+      bestBin = bin;
     }
   }
 
-  float freq = (interpolatedBin * SAMPLE_RATE) / FFT_SIZE;
-  return {true, freq, peakToNoise};
-}
+  float scoreToNoise = bestScore / noiseAverage;
+  float peakToNoise = rawPeak / noiseAverage;
 
-float normalizedCorrelationAtLag(uint16_t lag) {
-  double corr = 0.0;
-  double energyA = 0.0;
-  double energyB = 0.0;
-  uint16_t limit = FFT_SIZE - lag;
-
-  for (uint16_t i = 0; i < limit; i++) {
-    float a = centeredSamples[i];
-    float b = centeredSamples[i + lag];
-    corr += a * b;
-    energyA += a * a;
-    energyB += b * b;
+  if (scoreToNoise < SCORE_TO_NOISE_MIN || peakToNoise < PEAK_TO_NOISE_MIN) {
+    return {false, 0.0f, scoreToNoise, peakToNoise, 1.0f};
   }
 
-  if (energyA <= 0.0 || energyB <= 0.0) {
-    return 0.0f;
-  }
+  float strongestNonHarmonic = 0.0f;
+  for (uint16_t bin = minBin; bin <= maxBin; bin++) {
+    if (binIsHarmonicOf(bin, bestBin)) {
+      continue;
+    }
 
-  return (float)(corr / sqrt(energyA * energyB));
-}
-
-AutoPeak findAutocorrelationPeak() {
-  uint16_t minLag = (uint16_t)floorf(SAMPLE_RATE / MAX_NOTE_FREQ);
-  uint16_t maxLag = (uint16_t)ceilf(SAMPLE_RATE / MIN_NOTE_FREQ);
-
-  if (minLag < 2) {
-    minLag = 2;
-  }
-  if (maxLag > FFT_SIZE - 2) {
-    maxLag = FFT_SIZE - 2;
-  }
-
-  float bestCorr = 0.0f;
-  uint16_t bestLag = 0;
-
-  for (uint16_t lag = minLag - 1; lag <= maxLag + 1; lag++) {
-    corrTable[lag] = normalizedCorrelationAtLag(lag);
-  }
-
-  for (uint16_t lag = minLag; lag <= maxLag; lag++) {
-    float prev = corrTable[lag - 1];
-    float curr = corrTable[lag];
-    float next = corrTable[lag + 1];
-
-    if (curr > prev && curr >= next && curr > bestCorr) {
-      bestCorr = curr;
-      bestLag = lag;
+    if (magnitude[bin] > strongestNonHarmonic) {
+      strongestNonHarmonic = magnitude[bin];
     }
   }
 
-  if (bestLag == 0 || bestCorr < AUTOCORR_MIN) {
-    return {false, 0.0f, bestCorr};
+  float nonHarmonicRatio = rawPeak > 0.0f ? strongestNonHarmonic / rawPeak : 1.0f;
+  if (nonHarmonicRatio > NON_HARMONIC_RATIO_MAX) {
+    return {false, 0.0f, scoreToNoise, peakToNoise, nonHarmonicRatio};
   }
 
-  // Izvelamies pirmo gandriz tikpat stipro lokalas korelacijas piki.
-  // Tas samazina risku paradit oktavu/harmoniku pamata frekvences vieta.
-  float usableCorr = bestCorr * 0.85f;
-  if (usableCorr < AUTOCORR_MIN) {
-    usableCorr = AUTOCORR_MIN;
+  float freq = refinedFrequencyFromBin(bestBin);
+  if (freq < MIN_NOTE_FREQ || freq > MAX_NOTE_FREQ) {
+    return {false, 0.0f, scoreToNoise, peakToNoise, nonHarmonicRatio};
   }
 
-  for (uint16_t lag = minLag; lag <= maxLag; lag++) {
-    float prev = corrTable[lag - 1];
-    float curr = corrTable[lag];
-    float next = corrTable[lag + 1];
-
-    if (curr > prev && curr >= next && curr >= usableCorr) {
-      bestLag = lag;
-      bestCorr = curr;
-      break;
-    }
+  // If the raw peak is already at the chosen fundamental, use the refined raw
+  // peak bin. This improves clean sine/organ tones without breaking HPS cases.
+  if (binIsHarmonicOf(rawPeakBin, bestBin) && rawPeakBin <= bestBin + 2) {
+    freq = refinedFrequencyFromBin(rawPeakBin);
   }
 
-  float refinedLag = bestLag;
-  if (bestLag > minLag && bestLag < maxLag) {
-    float left = corrTable[bestLag - 1];
-    float center = corrTable[bestLag];
-    float right = corrTable[bestLag + 1];
-    float denom = left - (2.0f * center) + right;
-
-    if (fabsf(denom) > 0.0001f) {
-      float offset = 0.5f * (left - right) / denom;
-      if (offset > -1.0f && offset < 1.0f) {
-        refinedLag += offset;
-      }
-    }
-  }
-
-  return {true, SAMPLE_RATE / refinedLag, bestCorr};
+  return {true, freq, scoreToNoise, peakToNoise, nonHarmonicRatio};
 }
 
 float relativeDiff(float a, float b) {
@@ -351,22 +372,6 @@ float relativeDiff(float a, float b) {
     return 1.0f;
   }
   return fabsf(a - b) / bigger;
-}
-
-bool fftSupportsAutocorr(float fftFreq, float autoFreq) {
-  if (relativeDiff(fftFreq, autoFreq) < 0.18f) {
-    return true;
-  }
-
-  // Biezi spektra stiprakais pikis ir 2. vai 3. harmonika.
-  if (relativeDiff(fftFreq / 2.0f, autoFreq) < 0.10f) {
-    return true;
-  }
-  if (relativeDiff(fftFreq / 3.0f, autoFreq) < 0.08f) {
-    return true;
-  }
-
-  return false;
 }
 
 int freqToMidi(float freq) {
@@ -396,7 +401,7 @@ void printNoteName(int midi) {
   Serial.print((midi / 12) - 1);
 }
 
-bool detectCurrentNote(float rms, float* detectedFreq, int* detectedMidi, int* centsError) {
+bool detectCurrentNote(float rms, float* detectedFreq, int* detectedMidi, int* centsError, MonoFftResult* result) {
   float gate = currentRmsGate();
 
   if (rms < gate) {
@@ -405,23 +410,14 @@ bool detectCurrentNote(float rms, float* detectedFreq, int* detectedMidi, int* c
     return false;
   }
 
-  FftPeak fft = findFftPeak();
+  MonoFftResult fft = findMonoFftNote();
   if (!fft.valid) {
     return false;
   }
 
-  AutoPeak autocorr = findAutocorrelationPeak();
-  if (!autocorr.valid) {
-    return false;
-  }
-
-  if (!fftSupportsAutocorr(fft.freq, autocorr.freq)) {
-    return false;
-  }
-
-  float freq = autocorr.freq;
-  if (haveSmoothedFreq && relativeDiff(freq, smoothedFreq) < 0.20f) {
-    smoothedFreq = (smoothedFreq * 0.65f) + (freq * 0.35f);
+  float freq = fft.freq;
+  if (haveSmoothedFreq && relativeDiff(freq, smoothedFreq) < 0.12f) {
+    smoothedFreq = (smoothedFreq * 0.70f) + (freq * 0.30f);
   } else {
     smoothedFreq = freq;
     haveSmoothedFreq = true;
@@ -438,6 +434,7 @@ bool detectCurrentNote(float rms, float* detectedFreq, int* detectedMidi, int* c
   *detectedFreq = smoothedFreq;
   *detectedMidi = midi;
   *centsError = cents;
+  *result = fft;
 
   return true;
 }
@@ -449,8 +446,8 @@ void setup() {
   analogReadResolution(12);  // Pico ADC 0..4095
   buildWindowTable();
 
-  Serial.println("Trompetes frekvences analizators");
-  Serial.println("Druka tikai tad, ja signals ir pietiekami skals un tonalitate ir stabila.");
+  Serial.println("CT-S300 mono FFT frequency detector");
+  Serial.println("Play one key at a time. Chords/accompaniment should be off.");
   calibrateNoiseFloor();
 }
 
@@ -459,8 +456,9 @@ void loop() {
   float freq = 0.0f;
   int midi = -1;
   int cents = 0;
+  MonoFftResult result = {false, 0.0f, 0.0f, 0.0f, 0.0f};
 
-  if (detectCurrentNote(rms, &freq, &midi, &cents)) {
+  if (detectCurrentNote(rms, &freq, &midi, &cents, &result)) {
     uint32_t now = millis();
     if (now - lastPrintMs >= PRINT_PERIOD_MS) {
       lastPrintMs = now;
@@ -471,8 +469,12 @@ void loop() {
       Serial.print("  ");
       Serial.print(cents >= 0 ? "+" : "");
       Serial.print(cents);
-      Serial.print(" centi  RMS=");
-      Serial.println(rms, 1);
+      Serial.print(" cents  RMS=");
+      Serial.print(rms, 1);
+      Serial.print("  Q=");
+      Serial.print(result.scoreToNoise, 1);
+      Serial.print("  Mono=");
+      Serial.println(1.0f - result.nonHarmonicRatio, 2);
     }
   }
 }
